@@ -290,6 +290,7 @@ function unwrapCloudStore(buffer) {
   reader.readHeader()
 
   let payload = null
+  let modified = 0
 
   while (true) {
     const field = reader.readFieldHeader()
@@ -311,7 +312,7 @@ function unwrapCloudStore(buffer) {
 
         // Field 1.0: last-modified Unix timestamp
         if (containerField.id === 0 && containerField.type === BOND.UInt64) {
-          reader.readVarint()
+          modified = Number(reader.readVarint())
           continue
         }
 
@@ -341,7 +342,7 @@ function unwrapCloudStore(buffer) {
   }
 
   if (!payload) throw new Error('Bond payload is missing')
-  return { payload }
+  return { payload, modified }
 }
 
 function wrapCloudStore(timestamp, inner) {
@@ -371,10 +372,20 @@ function wrapCloudStore(timestamp, inner) {
   return writer.toBuffer()
 }
 
+// Windows advances the envelope timestamp by two seconds even when preview
+// and release happen within the same second. Keep state and settings separate.
+const lastModified = { state: 0, settings: 0 }
+
+function nextModified(record, previous, now) {
+  const timestamp = Math.max(Math.floor(now / 1000), previous + 2, lastModified[record] + 2)
+  lastModified[record] = timestamp
+  return timestamp
+}
+
 function filetimeNow(now) {
   const timestamp = Math.floor(now / 1000)
   const filetime = (BigInt(timestamp) + FILETIME_EPOCH_OFFSET_SECONDS) * FILETIME_TICKS_PER_SECOND + BigInt((now % 1000) * 10000)
-  return { timestamp, filetime }
+  return filetime
 }
 
 //
@@ -430,13 +441,13 @@ function scanState(payload) {
 
 // Returns a patched state blob, or null if the schema isn't recognized.
 function patchState(buffer, forceEnabled) {
-  const { payload } = unwrapCloudStore(buffer)
+  const { payload, modified } = unwrapCloudStore(buffer)
   const scan = scanState(payload)
 
   if (scan.unexpected) return null
 
   const now = Date.now()
-  const { timestamp, filetime } = filetimeNow(now)
+  const filetime = filetimeNow(now)
 
   const parts = []
   let cursor = 0
@@ -461,7 +472,7 @@ function patchState(buffer, forceEnabled) {
     parts.push(payload.subarray(cursor))
   }
 
-  return wrapCloudStore(timestamp, Buffer.concat(parts))
+  return wrapCloudStore(nextModified('state', modified, now), Buffer.concat(parts))
 }
 
 //
@@ -514,12 +525,12 @@ function scanSettings(payload) {
 // the schema isn't recognized. Every other byte, including unknown fields, is
 // preserved exactly.
 function patchColorTemperature(buffer, kelvin) {
-  const { payload } = unwrapCloudStore(buffer)
+  const { payload, modified } = unwrapCloudStore(buffer)
   const scan = scanSettings(payload)
 
   if (!scan.colorValue) return null
 
-  const { timestamp } = filetimeNow(Date.now())
+  const timestamp = nextModified('settings', modified, Date.now())
   const inner = Buffer.concat([
     payload.subarray(0, scan.colorValue.start),
     encodeVarint(zigzagEncode(kelvin)),
@@ -571,7 +582,7 @@ function parseTopFields(payload) {
 //              undefined -> field 70 left as-is
 function patchSettings(buffer, options = {}) {
   const { kelvin, preview } = options
-  const { payload } = unwrapCloudStore(buffer)
+  const { payload, modified } = unwrapCloudStore(buffer)
   const parsed = parseTopFields(payload)
 
   if (parsed.stopIndex === null) return null
@@ -624,7 +635,7 @@ function patchSettings(buffer, options = {}) {
 
   parts.push(payload.subarray(parsed.stopIndex, parsed.stopIndex + 1))
 
-  const { timestamp } = filetimeNow(Date.now())
+  const timestamp = nextModified('settings', modified, Date.now())
   return wrapCloudStore(timestamp, Buffer.concat(parts))
 }
 
